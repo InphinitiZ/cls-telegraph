@@ -1169,8 +1169,12 @@ class LiveMonitor:
         if curses is None:
             return
         if self.mouse_enabled:
-            # 仅启用按键/滚轮事件，不开启 REPORT_MOUSE_POSITION 避免鼠标移动刷屏
-            curses.mousemask(curses.ALL_MOUSE_EVENTS)
+            mask = curses.ALL_MOUSE_EVENTS
+            # macOS 等 ncurses ABI 1（无 BUTTON5_PRESSED）需要包含 REPORT_MOUSE_POSITION
+            # 才能接收滚轮向下事件（ncurses 仍只启用 ?1000h 点击/滚轮上报，不会跟踪移动）
+            if not hasattr(curses, "BUTTON5_PRESSED"):
+                mask |= getattr(curses, "REPORT_MOUSE_POSITION", 0)
+            curses.mousemask(mask)
         else:
             curses.mousemask(0)
 
@@ -1997,11 +2001,16 @@ class LiveMonitor:
         if curses is not None and key == curses.KEY_MOUSE:
             try:
                 _, _, _, _, bstate = curses.getmouse()
-                if bstate & curses.BUTTON4_PRESSED:
+                wheel_up = getattr(curses, "BUTTON4_PRESSED", 0)
+                wheel_down = (
+                    getattr(curses, "BUTTON5_PRESSED", 0)
+                    or getattr(curses, "REPORT_MOUSE_POSITION", 0)
+                )
+                if wheel_up and (bstate & wheel_up):
                     self.scroll_pos = max(0, self.scroll_pos - 3)
                     if self.scroll_pos == 0:
                         self.unread_new_count = 0
-                elif bstate & curses.BUTTON5_PRESSED:
+                elif wheel_down and (bstate & wheel_down):
                     at_bottom = self.scroll_pos >= max_scroll
                     self.scroll_pos = min(max_scroll, self.scroll_pos + 3)
                     if at_bottom:

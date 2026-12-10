@@ -102,4 +102,5 @@ python3 -m unittest discover -s tests -v
 - 所有 HTTP 请求需带浏览器 User-Agent，否则返回 418
 - v1 API 签名中空字符串参数（如 `category=`）也参与签名计算，不可省略
 - `curses` 绘制必须通过 `truncate_display_width` 控制终端列宽，不可依赖 `addnstr` 的字符计数参数
+- macOS 等 ncurses ABI 1 环境没有 `curses.BUTTON5_PRESSED`，鼠标滚轮向下通过 `REPORT_MOUSE_POSITION` 兜底处理，避免点击崩溃
 - 所有修改请通过 `python3 -m unittest discover -s tests -v` 回归验证

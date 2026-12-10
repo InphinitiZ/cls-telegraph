@@ -520,6 +520,30 @@ class TestLiveMonitor(unittest.TestCase):
         self.assertIn("...", joined)
         self.assertLess(joined.count("测"), 60)
 
+    def test_mouse_events_without_button5_attribute(self) -> None:
+        """macOS 等 ncurses ABI 1 缺少 BUTTON5_PRESSED 时，点击不崩溃且滚轮上下正常"""
+        if cls.curses is None:
+            return
+        mon = self._make_monitor()
+        items = [_make_item(i, 1000 + i * 10, "C", f"消息 {i} " + "测试" * 15) for i in range(1, 15)]
+        mon._apply_refresh_result(items, "")
+
+        # 模拟普通左键点击（BUTTON1_PRESSED）不会因缺少 BUTTON5_PRESSED 崩溃
+        with mock.patch.object(cls.curses, "getmouse", return_value=(0, 5, 5, 0, cls.curses.BUTTON1_PRESSED)):
+            self.assertTrue(mon.handle_key(cls.curses.KEY_MOUSE))
+            self.assertEqual(mon.scroll_pos, 0)
+
+        # 模拟滚轮向下（ABI 2 用 BUTTON5_PRESSED，ABI 1 用 REPORT_MOUSE_POSITION）
+        down_flag = getattr(cls.curses, "BUTTON5_PRESSED", 0) or cls.curses.REPORT_MOUSE_POSITION
+        with mock.patch.object(cls.curses, "getmouse", return_value=(0, 5, 5, 0, down_flag)):
+            self.assertTrue(mon.handle_key(cls.curses.KEY_MOUSE))
+            self.assertEqual(mon.scroll_pos, 3)
+
+        # 模拟滚轮向上（BUTTON4_PRESSED）
+        with mock.patch.object(cls.curses, "getmouse", return_value=(0, 5, 5, 0, cls.curses.BUTTON4_PRESSED)):
+            self.assertTrue(mon.handle_key(cls.curses.KEY_MOUSE))
+            self.assertEqual(mon.scroll_pos, 0)
+
     def test_search_cross_line_and_preserves_index_on_rebuild(self) -> None:
         mon = self._make_monitor()
         mon._stdscr = FakeStdscr(h=16, w=30)
