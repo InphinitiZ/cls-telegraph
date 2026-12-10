@@ -8,6 +8,7 @@
 cls-telegraph/
   cls_telegraph.py            # 核心单文件 CLI（CLSClient / FilterOptions / LiveMonitor / CLI）
   pyproject.toml              # 打包配置，注册 console script: cls-telegraph
+  setup.py                    # 兼容旧版 pip (< 21.3) / setuptools (< 61) 的可编辑安装垫片
   requirements.txt            # 依赖: requests, wcwidth, windows-curses(win32)
   LICENSE                     # MIT License
   README.md                   # 用户文档

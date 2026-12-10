@@ -16,15 +16,18 @@
 git clone https://github.com/InphinitiZ/cls-telegraph.git
 cd cls-telegraph
 
-# 方式一：可编辑安装，注册全局命令 cls-telegraph
-pip install -e .
-# 或使用 uv
+# 方式一（推荐）：使用 uv 安装全局命令 cls-telegraph
 uv tool install .
 
-# 方式二：直接安装依赖运行脚本
-pip install -r requirements.txt
-python cls_telegraph.py -h
+# 方式二：使用 pip / pip3 可编辑安装（兼容 macOS 自带旧版 pip3）
+pip3 install -e .
+
+# 方式三：仅安装依赖，直接运行脚本
+pip3 install -r requirements.txt
+python3 cls_telegraph.py -h
 ```
+
+> 提示：若使用 macOS 系统自带 `pip3` 安装后提示 `command not found: cls-telegraph`，请将用户脚本目录（如 `~/Library/Python/3.9/bin`）加入 `PATH`，或改用 `uv tool install .` / 直接运行 `python3 cls_telegraph.py`。
 
 依赖：Python 3.8+，`requests`、`wcwidth`（Windows 全屏模式额外依赖 `windows-curses`）
 
