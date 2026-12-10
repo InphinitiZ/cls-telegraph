@@ -1,125 +1,91 @@
 # 财联社电报 CLI
 
-命令行工具，获取和筛选 https://www.cls.cn/telegraph 的电报快讯。
+命令行工具，获取、筛选和实时监控 https://www.cls.cn/telegraph 的电报快讯。
 
 ## 项目结构
 
 ```
-cls/
-  cls_telegraph.py    # 单文件 CLI，包含所有逻辑
-  requirements.txt    # 依赖: requests
+cls-telegraph/
+  cls_telegraph.py            # 核心单文件 CLI（CLSClient / FilterOptions / LiveMonitor / CLI）
+  pyproject.toml              # 打包配置，注册 console script: cls-telegraph
+  requirements.txt            # 依赖: requests, wcwidth, windows-curses(win32)
+  LICENSE                     # MIT License
+  README.md                   # 用户文档
+  CLAUDE.md                   # 开发记录与架构说明
+  tests/
+    test_cls_telegraph.py     # 单元测试（unittest / pytest 兼容）
 ```
 
-## 运行
+## 运行与测试
 
 ```bash
-pip install -r requirements.txt
-python cls_telegraph.py -h
+pip install -e .
+cls-telegraph -h
+# 或直接运行
+python3 cls_telegraph.py -h
+
+# 运行单元测试
+python3 -m unittest discover -s tests -v
 ```
 
 ## API 体系
 
-项目使用了两套 API，各有分工：
-
-### v1 API（主力）
+### v1 API（主力，统一承载单次、实时刷新、历史加载与服务端分类）
 
 - **URL**: `https://www.cls.cn/v1/roll/get_roll_list`
-- **用途**: 单次获取、live 模式加载历史（支持无限深度分页）
+- **用途**: 单次获取、live 模式刷新、live 模式加载历史、流式 NDJSON 模式
 - **需要签名**: 是
-- **分页**: `last_time` 参数传入最后一条的 `ctime`，返回更早的数据
-- **服务端分类**: `category` 参数（red/announcement/watch/hk_us/fund/remind）
-- **签名算法**: 所有参数（含 app/os/sv/category 等）按 key 字母排序 → 拼接为 `key=value&key=value` → SHA-1 hex → MD5 hex
+- **分页**: `last_time` 参数传入更早时间戳（`--before` 时从 `before + 1` 启动以兼容 `<` 与 `<=` 语义）
+- **服务端分类**: `category` 参数（`""`/red/announcement/watch/hk_us/fund/remind）
+- **签名算法**: 所有参数（含 app/os/sv/category 等，空值不可省略）按 key 字母排序 → 拼接为 `key=value&key=value` → SHA-1 hex → MD5 hex
 
-### nodeapi（辅助）
+### nodeapi（降级备用）
 
 - **URL**: `https://www.cls.cn/nodeapi/updateTelegraphList`
-- **用途**: live 模式定时刷新最新数据
-- **需要签名**: 否（但需要浏览器 User-Agent）
-- **限制**: 总数据池约 50 条，不支持深度分页
-
-### 为什么两套 API 并存
-
-- nodeapi 无需签名、响应快，适合高频轮询刷新
-- v1 API 支持无限分页和服务端分类过滤，适合批量获取和历史加载
-- live 模式中：刷新用 nodeapi，加载历史用 v1 API
+- **用途**: 当 `category == ""` 且 `v1 API` 失败时作为降级备用（有分类时不降级，避免静默丢失分类过滤）
+- **需要签名**: 否（需要浏览器 User-Agent）
+- **限制**: 总数据池约 50 条，不支持深度分页和服务端分类
 
 ## 开发历程
 
-### 第一阶段：需求分析与 API 探测
+### 第一至六阶段（基础功能与 v1 API 突破）
 
-1. 通过 WebFetch 分析 https://www.cls.cn/telegraph 页面结构
-2. 发现页面基于 Next.js，初始数据通过 `initialState.telegraph.telegraphList` 嵌入 HTML
-3. 探测到 nodeapi 接口：`/nodeapi/updateTelegraphList` 和 `/nodeapi/telegraphList`
-4. 确认数据字段结构：id, title, content, ctime, level(A/B/C), stock_list, subjects, audio_url 等
-5. 发现网站的分类筛选（全部/加红/公司/看盘/港美股/基金/提醒）是客户端过滤，API 不直接支持
-
-### 第二阶段：初版实现
-
-1. 单文件 Python CLI，基于 `argparse` + `requests`
-2. 使用 nodeapi 获取数据，客户端做所有过滤（level/keyword/subject/stock/时间戳）
-3. 支持终端彩色输出和 JSON 输出
-4. 初版 `-f` 模式是简单的 `time.sleep` 循环 + print 追加
-
-### 第三阶段：遇到问题与修复
-
-- **418 错误**: nodeapi 拒绝无 User-Agent 的请求 → 添加浏览器 Headers
-- **分类不生效**: nodeapi 的 category 参数无效，所有分类都返回相同数据 → 确认是客户端过滤
-
-### 第四阶段：live 模式重写（参照 wscn）
-
-参照 `/Users/zhangjinshi/claudecode_workplace/wallstreetcn_com/wscn.py` 的 live 模式，将 `-f` 重写为 curses 全屏 UI：
-
-- 顶部栏：标题 + 实时时间 + 筛选条件
-- 中间：带颜色的电报内容（A=红色加粗, B=黄色, C=青色），CJK 感知换行
-- 底部：状态栏（总条数、刷新倒计时、操作提示、搜索状态）
-- 交互：j/k 滚动、鼠标滚轮、gg/G 跳转、/ 搜索、n/N 匹配导航、q 退出
-- 新电报 `★ NEW` 高亮，有新内容自动回顶部
-- 滚到顶部按 ↑ 手动触发刷新
-
-### 第五阶段：突破 50 条限制
-
-发现 nodeapi 两个接口数据池都只有约 50 条，无法加载更多历史。通过分析网站 JS bundle 找到了 v1 API：
-
-1. 从 `pages/telegraph.js` 找到真正的 API 路径 `/v1/roll/get_roll_list` 和参数（refresh_type, rn, last_time, category）
-2. 追踪 `Object(Q.request)` → `bMwp` 模块 → 发现请求带签名参数 `sign`
-3. 追踪签名函数 `p` → `W2Yj` 模块 → 依赖 `KjvB`(SHA-1) 和 `aCH8`(MD5)
-4. 逆向出签名算法：所有参数（含 app/os/sv）按 key 排序拼接 → SHA-1 → MD5
-5. 尝试多种参数组合，确认签名必须包含所有参数（含空 category）
-6. v1 API 支持无限分页，成功获取 80+ 条数据
-
-### 第六阶段：整合与 bug 修复
-
-- 非 live 模式改用 v1 API，自动分页获取任意条数
-- live 模式加载历史改用 v1 API
-- 新增 `-c/--category` 参数支持服务端分类过滤
-- 修复：`filter_args` 中的 `category` 不应传给客户端 `filter_items`（它是 API 层参数）
-- 修复：v1 API 每次最多返回约 20 条，非 live 模式需多次分页请求
+- 逆向分析财联社 Next.js 页面与 `pages/telegraph.js` bundle，提取出 `/v1/roll/get_roll_list` 及其 SHA-1→MD5 签名算法，突破 nodeapi 50 条限制并支持服务端分类过滤
+- 实现命令行筛选、彩色终端输出、JSON 输出及初版 curses 全屏监控
 
 ### 第七阶段：live 模式正文显示残缺修复
 
-现象：live 模式下，含换行的长正文（如《新闻联播》要闻汇总）只能看到首尾几行残片，中间内容凭空消失。
+- 修复 `cjk_wrap` 不识别 `\n` 导致 curses `addnstr` 折行覆盖中间正文的问题
+- 新增 `--content-limit N` 参数
 
-根因：
-1. `cjk_wrap` 逐字符累计宽度时把 `\n` 当宽度 1 的普通字符塞进当前行，不断行
-2. `render_item_lines` 渲染 `content` 段时直接把整段（含 `\n`）丢给 `cjk_wrap`
-3. 产出的"逻辑行"里嵌着原始 `\n`，`stdscr.addnstr` 把 `\n` 当真换行处理，撑出额外屏幕行
-4. 后续 `display_lines` 按 `body_start + i` 绝对行号绘制，覆盖掉被撑出来的行 → 中间内容被盖掉
+### 第八阶段：全面重构与体验升级
 
-修复：
-- `cjk_wrap` 遇到 `\n` 强制断行（应用 `subsequent_indent`），从根上保证产出的每行不含 `\n`
-- 正文截断从硬编码 200 提升到默认 1000，并新增 `--content-limit N` 参数，live 与非 live 共用
-
-非 live 模式没踩到这个坑因为走的是 `print()`，原生处理 `\n`。
+1. **Bug 修复**
+   - 修复 live 模式 `-c/--category` 刷新走 nodeapi 导致分类失效的问题，统一 `fetch_latest` 优先走 `v1 API`（无分类时保留 nodeapi 降级）
+   - 修复非 live 分页缺失 `id` 去重、`--before` 未作游标起点、`--since` 不提前终止、过滤场景 `max_rounds` 不足及接口停滞风险
+   - 修复 live 历史加载游标从过滤后 `all_items` 推算导致高过滤条件下卡死在同一批数据的问题，改为独立的原始响应 `history_cursor` + 连翻机制
+   - 修复 `gg` 被 `timeout(200)` 返回 `-1` 覆盖 `last_key` 导致几乎无法触发的问题
+   - 修复 `_do_search_input` 在 `timeout(200)` 下 `getch()+ungetch()+get_wch()` 导致的中文输入缺陷，改为输入期间阻塞 `get_wch()`
+   - 修复 curses 中 `addnstr` 按字符数而非列宽截断导致中文/长股票行溢出覆盖问题；接入 `wcwidth` + 字素簇切分，清理 `\r`/`\t` 控制字符，全链路使用 `truncate_display_width`
+   - 修复 live 模式下 `--no-stock` 被忽略、刷新重置搜索索引、跨折行关键词漏检、`ESC` 误退出等问题
+2. **架构与网络稳健性**
+   - 新增 `CLSClient`（复用 `requests.Session` + `HTTPAdapter`/`Retry` 自动重试 + `CLSError` 统一错误处理）
+   - 将 350 行闭包式 `live_monitor()` 重构为 `LiveMonitor` 类，网络请求移至后台线程通过 `queue.Queue` + 序列号回传主线程，彻底消除 UI 卡顿与切分类竞态
+   - 统一 `extract_display_body`（去除 `【标题】` 重复前缀）、`get_ctime`、`parse_rise_range` 等防御性工具，并对 live 模式列表增加 `MAX_LIVE_ITEMS` 内存上限
+3. **体验与工程化升级**
+   - Live 模式：非顶部阅读时保持锚点不打断并显示未读数、按需重绘降 CPU、支持 `1-7` 切分类 / `L` 切等级 / `r` 刷新 / `p` 暂停 / `s` 股票开关 / `m` 鼠标开关 / `?` 帮助面板 / `--bell` / `--notify`
+   - CLI：支持相对时间与日期时间解析（`2h`/`09:30`/`2026-04-02`）、多等级（`-l A,B`）、多关键词与 `--exclude`、TTY/`NO_COLOR` 自动色彩控制、`-f --json` NDJSON 流式输出
+   - 工程化：新增 `pyproject.toml`、`LICENSE`、`tests/test_cls_telegraph.py` 单元测试套件
 
 ## 电报数据字段
 
-每条电报（roll_data 数组元素）的关键字段：
+每条电报（`roll_data` 数组元素）的关键字段：
 
 | 字段 | 说明 |
 |------|------|
 | id | 唯一 ID |
 | title | 标题（可能为空） |
-| content | 正文（与 title 可能相同） |
+| content | 正文（常以 `【标题】` 开头） |
 | ctime | 发布 Unix 时间戳 |
 | level | 重要等级: A(加红/重大), B(较重要), C(普通) |
 | stock_list | 关联股票数组，含 name, StockID, RiseRange |
@@ -134,6 +100,5 @@ python cls_telegraph.py -h
 
 - 所有 HTTP 请求需带浏览器 User-Agent，否则返回 418
 - v1 API 签名中空字符串参数（如 `category=`）也参与签名计算，不可省略
-- nodeapi 的 `updateTelegraphList` 返回最新数据（用于刷新），`telegraphList` 返回更早数据（分页），但两者数据池都限制在约 50 条
-- v1 API 的 `last_time` 语义是"返回该时间之前的数据"，用于向下分页
-- `cjk_wrap` 现在会把 `\n` 当强制断行，调用方不必再预先 `split("\n")`；新增依赖此行为的调用点直接传含 `\n` 文本即可
+- `curses` 绘制必须通过 `truncate_display_width` 控制终端列宽，不可依赖 `addnstr` 的字符计数参数
+- 所有修改请通过 `python3 -m unittest discover -s tests -v` 回归验证
