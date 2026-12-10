@@ -1,0 +1,26 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "cls-telegraph"
+version = "0.2.0"
+description = "财联社电报 CLI - 在终端获取、筛选和实时监控财联社电报快讯"
+readme = "README.md"
+license = { file = "LICENSE" }
+requires-python = ">=3.8"
+dependencies = [
+    "requests>=2.28.0",
+    "wcwidth>=0.2.5",
+    "windows-curses>=2.3.0; sys_platform == 'win32'",
+]
+
+[project.scripts]
+cls-telegraph = "cls_telegraph:main"
+
+[project.urls]
+Homepage = "https://github.com/InphinitiZ/cls-telegraph"
+Repository = "https://github.com/InphinitiZ/cls-telegraph"
+
+[tool.setuptools]
+py-modules = ["cls_telegraph"]
