@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "cls-telegraph"
-version = "0.2.0"
+version = "0.2.1"
 description = "财联社电报 CLI - 在终端获取、筛选和实时监控财联社电报快讯"
 readme = "README.md"
 license = { file = "LICENSE" }
