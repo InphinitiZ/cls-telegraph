@@ -15,9 +15,10 @@ import threading
 import time as _time
 import unicodedata
 import warnings
-from dataclasses import dataclass, field
-from datetime import datetime, timedelta
-from typing import Any, Dict, Iterator, List, Optional, Sequence, Set, Tuple
+from collections import OrderedDict
+from dataclasses import dataclass, field, replace
+from datetime import date, datetime, timedelta
+from typing import Any, Dict, FrozenSet, Iterator, List, Optional, Sequence, Set, Tuple
 
 warnings.filterwarnings("ignore", message=r"urllib3 v2 only supports OpenSSL")
 
@@ -225,7 +226,7 @@ def cjk_wrap(
     for p_idx, para in enumerate(paragraphs):
         cur_indent = initial_indent if p_idx == 0 else subsequent_indent
         cur_indent_w = init_w if p_idx == 0 else sub_w
-        if cur_indent_w >= safe_width:
+        if cur_indent_w > safe_width - 2:
             cur_indent = truncate_display_width(cur_indent, max(0, safe_width - 2), ellipsis="")
             cur_indent_w = display_width(cur_indent)
 
@@ -247,7 +248,7 @@ def cjk_wrap(
                 lines.append(line)
                 next_indent = subsequent_indent
                 next_indent_w = sub_w
-                if next_indent_w >= safe_width:
+                if next_indent_w > safe_width - 2:
                     next_indent = truncate_display_width(
                         next_indent, max(0, safe_width - 2), ellipsis=""
                     )
@@ -405,7 +406,7 @@ def get_ctime(item: Dict[str, Any]) -> int:
         return 0
     try:
         return int(val)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return 0
 
 
@@ -423,7 +424,7 @@ def parse_rise_range(rise: Any) -> Optional[float]:
         return None
     try:
         return float(rise)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None
 
 
@@ -448,8 +449,6 @@ def extract_display_body(
     # 完全相同，或正文仅是 【标题】
     if c == t or c.strip("【】") == t:
         return ""
-    if t.startswith(c[:20]) and len(c) <= len(t) + 4:
-        return ""
 
     # 财联社常见格式：content = "【标题】正文补充内容..."
     bracketed = f"【{t}】"
@@ -464,10 +463,17 @@ def extract_display_body(
     return c
 
 
+def display_headline(title: str, content: str, limit: int) -> str:
+    headline = sanitize_text(title or content).strip()
+    if not title and limit > 0 and len(headline) > limit:
+        return headline[:limit] + "..."
+    return headline
+
+
 def extract_subjects(item: Dict[str, Any]) -> List[str]:
     subjects = item.get("subjects") or []
     return [
-        str(s.get("subject_name")).strip()
+        sanitize_text(str(s.get("subject_name")), single_line=True).strip()
         for s in subjects
         if isinstance(s, dict) and s.get("subject_name")
     ]
@@ -554,7 +560,7 @@ def filter_items(
             i
             for i in result
             if any(
-                sub_kw in (s.get("subject_name") or "").lower()
+                sub_kw in str(s.get("subject_name") or "").lower()
                 for s in (i.get("subjects") or [])
                 if isinstance(s, dict)
             )
@@ -566,8 +572,8 @@ def filter_items(
             i
             for i in result
             if any(
-                stock_lower in (s.get("StockID") or "").lower()
-                or stock_lower in (s.get("name") or "").lower()
+                stock_lower in str(s.get("StockID") or "").lower()
+                or stock_lower in str(s.get("name") or "").lower()
                 for s in (i.get("stock_list") or [])
                 if isinstance(s, dict)
             )
@@ -605,6 +611,39 @@ def _make_sign(params: Dict[str, Any]) -> str:
     sign_str = "&".join(f"{k}={params[k]}" for k in sorted(params.keys()))
     sha1 = hashlib.sha1(sign_str.encode()).hexdigest()
     return hashlib.md5(sha1.encode()).hexdigest()
+
+
+def _roll_items(data: Dict[str, Any]) -> List[Dict[str, Any]]:
+    """在网络边界校验响应。坏页不能当成空页，也不能推进实时游标。"""
+    payload = data.get("data")
+    if payload is None and "data" in data:
+        return []
+    if not isinstance(payload, dict) or "roll_data" not in payload:
+        raise CLSError("接口缺少 data.roll_data")
+    rows = payload["roll_data"]
+    if rows is None:
+        return []
+    if not isinstance(rows, list):
+        raise CLSError("接口 roll_data 不是列表")
+    for index, row in enumerate(rows):
+        if not isinstance(row, dict):
+            raise CLSError(f"第 {index + 1} 条电报格式异常")
+        try:
+            stamp = get_ctime(row)
+            if stamp <= 0:
+                raise ValueError
+            datetime.fromtimestamp(stamp)
+        except (ValueError, OSError, OverflowError) as exc:
+            raise CLSError(f"第 {index + 1} 条电报时间戳异常") from exc
+        if not isinstance(row.get("id"), (int, str, type(None))):
+            raise CLSError(f"第 {index + 1} 条电报 ID 异常")
+        for name in ("title", "content", "level"):
+            if row.get(name) is not None and not isinstance(row[name], str):
+                raise CLSError(f"第 {index + 1} 条电报 {name} 格式异常")
+        for name in ("stock_list", "subjects"):
+            if row.get(name) is not None and not isinstance(row[name], list):
+                raise CLSError(f"第 {index + 1} 条电报 {name} 格式异常")
+    return rows
 
 
 class CLSClient:
@@ -662,7 +701,7 @@ class CLSClient:
             "os": "web",
             "sv": "8.4.6",
             "refresh_type": "1",
-            "rn": str(count),
+            "rn": str(min(count, HISTORY_PAGE_SIZE)),
             "last_time": str(ts),
             "category": category,
         }
@@ -670,9 +709,7 @@ class CLSClient:
         data = self._get_json(API_V1_URL, params)
         if data.get("errno") not in (None, 0, "0"):
             raise CLSError(f"v1 API 返回错误: errno={data.get('errno')}, msg={data.get('msg', '')}")
-        payload = data.get("data") or {}
-        roll = payload.get("roll_data") if isinstance(payload, dict) else []
-        return list(roll or [])
+        return _roll_items(data)
 
     def fetch_nodeapi(self, count: int = 20) -> List[Dict[str, Any]]:
         """通过 nodeapi 获取最新电报（无分类参数，用作无分类场景的降级备份）"""
@@ -680,14 +717,12 @@ class CLSClient:
             "app": "CailianpressWeb",
             "os": "web",
             "sv": "8.4.6",
-            "rn": count,
+            "rn": min(count, HISTORY_PAGE_SIZE),
         }
         data = self._get_json(f"{NODEAPI_URL}/updateTelegraphList", params)
         if data.get("error") not in (0, "0"):
             raise CLSError(f"nodeapi 返回错误: error={data.get('error')}")
-        payload = data.get("data") or {}
-        roll = payload.get("roll_data") if isinstance(payload, dict) else []
-        return list(roll or [])
+        return _roll_items(data)
 
     def fetch_latest(self, count: int = 20, category: str = "") -> List[Dict[str, Any]]:
         """获取最新电报：统一优先走 v1 API（确保分类过滤一致）；无分类时失败可降级 nodeapi"""
@@ -706,11 +741,11 @@ class CLSClient:
     ) -> List[Dict[str, Any]]:
         """自动分页批量获取，支持去重、--before 游标起点、--since 提前终止与防停滞保护"""
         opts = filters or FilterOptions()
-        page_size = 20
+        page_size = HISTORY_PAGE_SIZE
         if max_pages is not None:
             rounds = max(1, max_pages)
         elif opts.has_client_filters():
-            rounds = min(max(count * 3, 40), 100)
+            rounds = max((count + page_size - 1) // page_size + 2, min(max(count * 3, 40), 100))
         else:
             rounds = max((count + page_size - 1) // page_size + 2, 3)
 
@@ -760,6 +795,74 @@ class CLSClient:
             last_time = next_last_time
 
         return items[:count]
+
+
+@dataclass(frozen=True)
+class FollowCursor:
+    """保存上一轮原始数据的最新一秒及这一秒已读的 ID，独立于筛选和界面缓存。"""
+
+    timestamp: int = 0
+    keys: FrozenSet[Any] = frozenset()
+
+    def is_new(self, item: Dict[str, Any]) -> bool:
+        ts = get_ctime(item)
+        return ts > self.timestamp or (ts == self.timestamp and get_item_key(item) not in self.keys)
+
+    def advance(self, rows: Sequence[Dict[str, Any]]) -> "FollowCursor":
+        newest = max(map(get_ctime, rows), default=0)
+        if not newest or newest < self.timestamp:
+            return self
+        keys = frozenset(get_item_key(it) for it in rows if get_ctime(it) == newest)
+        if newest == self.timestamp:
+            keys |= self.keys
+        return FollowCursor(newest, keys)
+
+
+def fetch_follow(
+    client: CLSClient,
+    filters: FilterOptions,
+    count: int,
+    cursor: FollowCursor,
+) -> List[Dict[str, Any]]:
+    """首次取最近 count 条，后续向前补到上次原始时间边界。整轮成功后再提交游标。"""
+    size = min(count, HISTORY_PAGE_SIZE)
+    before = filters.before
+    if before is not None and before <= _time.time():
+        page = client.fetch_v1(last_time=before + 1, count=size, category=filters.category)
+    else:
+        page = client.fetch_latest(count=size, category=filters.category)
+
+    by_key: Dict[Any, Dict[str, Any]] = {}
+    previous_min: Optional[int] = None
+    while page:
+        for item in page:
+            if before is None or get_ctime(item) <= before:
+                by_key.setdefault(get_item_key(item), item)
+        oldest = min(map(get_ctime, page))
+        if cursor.timestamp:
+            if oldest < cursor.timestamp or (oldest == cursor.timestamp and not cursor.keys.isdisjoint(by_key)):
+                break
+        elif (
+            len(by_key) >= count or len(page) < size
+            or (filters.since is not None and oldest < filters.since)
+        ):
+            break
+
+        if previous_min is not None and oldest >= previous_min:
+            if cursor.timestamp or len(page) >= HISTORY_PAGE_SIZE:
+                raise CLSError("实时分页未前进，保留上次进度，稍后重试")
+            break
+        previous_min = oldest
+        size = HISTORY_PAGE_SIZE
+        # v1 使用严格小于的时间游标，多取边界一秒，避免同秒电报跨页遗漏。
+        page = client.fetch_v1(
+            last_time=oldest + 1, count=size, category=filters.category
+        )
+        if not page and cursor.timestamp:
+            raise CLSError("补拉电报时意外返回空页，保留上次进度，稍后重试")
+
+    rows = sorted(by_key.values(), key=get_ctime, reverse=True)
+    return rows if cursor.timestamp else rows[:count]
 
 
 _DEFAULT_CLIENT: Optional[CLSClient] = None
@@ -832,8 +935,8 @@ def _format_stocks_ansi(item: Dict[str, Any], use_color: bool) -> str:
     for s in stock_list:
         if not isinstance(s, dict):
             continue
-        name = s.get("name") or ""
-        sid = s.get("StockID") or ""
+        name = sanitize_text(str(s.get("name") or ""), single_line=True)
+        sid = sanitize_text(str(s.get("StockID") or ""), single_line=True)
         rise_val = parse_rise_range(s.get("RiseRange"))
         if rise_val is None:
             rise_str = ""
@@ -865,12 +968,10 @@ def format_terminal(
 
     for item in items:
         ctime = get_ctime(item)
-        level = str(item.get("level") or "C").upper()
+        level = sanitize_text(str(item.get("level") or "C"), single_line=True).upper()
         title = item.get("title") or ""
         content = item.get("content") or ""
-        headline = title or content
-        if not title and content_limit > 0 and len(headline) > content_limit:
-            headline = headline[:content_limit] + "..."
+        headline = display_headline(title, content, content_limit)
         color = level_colors.get(level, "")
         end_color = reset if color else ""
 
@@ -910,22 +1011,26 @@ def stream_ndjson(
     max_polls: Optional[int] = None,
 ) -> None:
     """非交互实时流式模式（-f --json / -f --jsonl）：按时间升序输出新电报为 NDJSON"""
-    seen_keys: Set[Any] = set()
+    seen_keys: OrderedDict = OrderedDict()
+    cursor = FollowCursor()
     polls = 0
     while True:
         polls += 1
+        final_poll = filters.before is not None and filters.before < int(_time.time())
         try:
-            raw = client.fetch_latest(count=initial_count, category=filters.category)
+            raw = fetch_follow(client, filters, initial_count, cursor)
             matched = filter_with_options(raw, filters)
-            new_items: List[Dict[str, Any]] = []
-            for it in matched:
+            for it in sorted(matched, key=get_ctime):
                 key = get_item_key(it)
-                if key not in seen_keys:
-                    seen_keys.add(key)
-                    new_items.append(it)
-            # 按发布时间从旧到新输出，符合日志流习惯
-            for it in sorted(new_items, key=get_ctime):
+                if not cursor.is_new(it) or key in seen_keys:
+                    continue
                 print(json.dumps(it, ensure_ascii=False), flush=True)
+                seen_keys[key] = None
+                if len(seen_keys) > MAX_LIVE_ITEMS:
+                    seen_keys.popitem(last=False)
+            cursor = cursor.advance(raw)
+            if final_poll:
+                break
         except CLSError as exc:
             print(f"刷新失败: {exc}", file=sys.stderr, flush=True)
 
@@ -964,6 +1069,13 @@ class RenderLine:
     item_key: Any = None
 
 
+@dataclass(frozen=True)
+class CachedItem:
+    signature: Tuple[Any, ...]
+    day: date
+    lines: List[RenderLine]
+
+
 def render_item_lines(
     item: Dict[str, Any],
     width: int,
@@ -972,14 +1084,12 @@ def render_item_lines(
 ) -> List[Tuple[str, str]]:
     """将一条电报渲染为多行 (tag, text) 列表（每行均保证按列宽换行且无控制字符）"""
     lines: List[Tuple[str, str]] = []
-    safe_w = max(width - 1, 10)
+    safe_w = max(width - 1, 2)
     ctime = get_ctime(item)
     level = str(item.get("level") or "C").upper()
     title = item.get("title") or ""
     content = item.get("content") or ""
-    headline = sanitize_text(title or content).strip()
-    if not title and content_limit > 0 and len(headline) > content_limit:
-        headline = headline[:content_limit] + "..."
+    headline = display_headline(title, content, content_limit)
 
     time_str = format_time_short(ctime)
     if level == "A":
@@ -1042,16 +1152,20 @@ def render_item_lines(
     return lines
 
 
-def _item_searchable_text(item: Dict[str, Any], show_stock: bool = True) -> str:
-    """构建用于跨折行搜索的完整文本"""
+def _item_searchable_text(
+    item: Dict[str, Any], show_stock: bool = True, content_limit: int = 1000,
+) -> str:
+    """仅搜索当前实际展示的内容，保留跨折行匹配。"""
+    title = item.get("title") or ""
+    content = item.get("content") or ""
     parts = [
-        sanitize_text(item.get("title") or "", single_line=True),
-        sanitize_text(item.get("content") or "", single_line=True),
-        " ".join(extract_subjects(item)),
+        display_headline(title, content, content_limit),
+        extract_display_body(title, content, content_limit),
+        ", ".join(extract_subjects(item)),
     ]
     if show_stock:
         parts.append(format_stocks_plain(item))
-    return " ".join(p for p in parts if p).lower()
+    return "\n".join(sanitize_text(p, single_line=True) for p in parts if p).lower()
 
 
 HELP_LINES: List[str] = [
@@ -1087,6 +1201,9 @@ class LiveMonitor:
     bell: bool = False
     notify: bool = False
     max_items: int = MAX_LIVE_ITEMS
+    initial_count: int = 20
+    notify_levels: Tuple[str, ...] = ("A",)
+    use_color: bool = True
 
     # 运行时状态
     all_items: List[Dict[str, Any]] = field(default_factory=list, init=False)
@@ -1106,6 +1223,8 @@ class LiveMonitor:
     loading_history: bool = field(default=False, init=False)
     history_cursor: Optional[int] = field(default=None, init=False)
     history_exhausted: bool = field(default=False, init=False)
+    _follow_cursor: FollowCursor = field(default_factory=FollowCursor, init=False)
+    _in_history: bool = field(default=False, init=False)
     _last_history_trigger: float = field(default=0.0, init=False)
     _req_seq: int = field(default=0, init=False)
     _results: "queue.Queue[Tuple[Any, ...]]" = field(default_factory=queue.Queue, init=False)
@@ -1122,12 +1241,25 @@ class LiveMonitor:
     _tag_attr: Dict[str, int] = field(default_factory=dict, init=False)
     _dirty: bool = field(default=True, init=False)
     _last_drawn_sec: int = field(default=-1, init=False)
+    _line_cache: Dict[Any, CachedItem] = field(default_factory=dict, init=False)
+    _layout_date: Optional[date] = field(default=None, init=False)
+    _poll_started: float = field(default=0.0, init=False)
 
     def run(self) -> None:
         if curses is None:
             raise CLSError("当前 Python 环境缺少 curses 模块（Windows 请安装 windows-curses）")
+        if not sys.stdin.isatty() or not sys.stdout.isatty() or os.environ.get("TERM") == "dumb":
+            raise CLSError("全屏模式需要交互式终端，管道或日志请使用 -f --jsonl")
         os.environ.setdefault("ESCDELAY", "25")
-        curses.wrapper(self._main)
+        try:
+            curses.wrapper(self._main)
+        except curses.error as exc:
+            raise CLSError(f"终端不支持全屏模式，请尝试 -f --jsonl（{exc}）") from exc
+
+    def _color_pair(self, number: int) -> int:
+        if not self.use_color:
+            return curses.A_REVERSE if number in (8, 9) else 0
+        return curses.color_pair(number)
 
     def _init_curses(self, stdscr: Any) -> None:
         self._stdscr = stdscr
@@ -1140,29 +1272,37 @@ class LiveMonitor:
             curses.curs_set(0)
         except curses.error:
             pass
-        curses.use_default_colors()
         self._apply_mouse_mode()
-
-        curses.init_pair(1, curses.COLOR_CYAN, -1)                   # 普通/时间
-        curses.init_pair(2, curses.COLOR_RED, -1)                    # level A
-        curses.init_pair(3, curses.COLOR_YELLOW, -1)                 # level B
-        curses.init_pair(4, curses.COLOR_GREEN, -1)                  # 股票
-        curses.init_pair(5, curses.COLOR_MAGENTA, -1)                # 话题
-        curses.init_pair(6, curses.COLOR_GREEN, -1)                  # 状态栏
-        curses.init_pair(7, curses.COLOR_WHITE, -1)                  # 日期/header
-        curses.init_pair(8, curses.COLOR_BLACK, curses.COLOR_YELLOW) # 搜索高亮
-        curses.init_pair(9, curses.COLOR_BLACK, curses.COLOR_CYAN)   # 当前搜索命中
+        # wrapper 已启用 start_color，单色模式也要恢复终端默认前景和背景。
+        if curses.has_colors():
+            try:
+                curses.use_default_colors()
+            except curses.error:
+                self.use_color = False
+        else:
+            self.use_color = False
+        if self.use_color:
+            try:
+                colors = (curses.COLOR_CYAN, curses.COLOR_RED, curses.COLOR_YELLOW,
+                          curses.COLOR_GREEN, curses.COLOR_MAGENTA, curses.COLOR_GREEN,
+                          curses.COLOR_WHITE)
+                for number, foreground in enumerate(colors, 1):
+                    curses.init_pair(number, foreground, -1)
+                curses.init_pair(8, curses.COLOR_BLACK, curses.COLOR_YELLOW)
+                curses.init_pair(9, curses.COLOR_BLACK, curses.COLOR_CYAN)
+            except (curses.error, ValueError):
+                self.use_color = False
 
         self._tag_attr = {
-            "normal": curses.color_pair(1),
-            "level_a": curses.color_pair(2) | curses.A_BOLD,
-            "level_b": curses.color_pair(3),
-            "content": curses.color_pair(0),
-            "stock": curses.color_pair(4),
-            "subject": curses.color_pair(5),
-            "date": curses.color_pair(7) | curses.A_BOLD,
-            "sep": curses.color_pair(0),
-            "new": curses.color_pair(7) | curses.A_BOLD | curses.A_REVERSE,
+            "normal": self._color_pair(1),
+            "level_a": self._color_pair(2) | curses.A_BOLD,
+            "level_b": self._color_pair(3),
+            "content": self._color_pair(0),
+            "stock": self._color_pair(4),
+            "subject": self._color_pair(5),
+            "date": self._color_pair(7) | curses.A_BOLD,
+            "sep": self._color_pair(0),
+            "new": self._color_pair(7) | curses.A_BOLD | curses.A_REVERSE,
         }
 
     def _apply_mouse_mode(self) -> None:
@@ -1197,13 +1337,16 @@ class LiveMonitor:
         if self.refreshing:
             return
         self.refreshing = True
+        self._poll_started = _time.time()
         self._dirty = True
         seq = self._req_seq
-        category = self.filters.category
+        filters = replace(self.filters)
+        cursor = self._follow_cursor
+        count = min(self.initial_count, self.max_items)
 
         def _worker() -> None:
             try:
-                raw = self.client.fetch_latest(count=20, category=category)
+                raw = fetch_follow(self.client, filters, count, cursor)
                 self._results.put(("refresh", seq, raw, ""))
             except Exception as exc:
                 self._results.put(("refresh", seq, [], f"刷新失败: {exc}"))
@@ -1212,7 +1355,7 @@ class LiveMonitor:
 
     def trigger_load_history(self) -> None:
         """在后台线程加载更早的历史电报（游标与过滤结果解耦，避免卡死）"""
-        if self.loading_history or self.history_exhausted:
+        if self.loading_history or self.history_exhausted or (self.first_load and self.refreshing):
             return
         now = _time.time()
         if now - self._last_history_trigger < 1.0:
@@ -1226,16 +1369,7 @@ class LiveMonitor:
         if start_cursor is None and self.filters.before is not None:
             start_cursor = self.filters.before + 1
         seen_snapshot = set(self.seen_keys)
-        filters_snapshot = FilterOptions(
-            levels=self.filters.levels,
-            keywords=self.filters.keywords,
-            excludes=self.filters.excludes,
-            subject=self.filters.subject,
-            stock=self.filters.stock,
-            since=self.filters.since,
-            before=self.filters.before,
-            category=category,
-        )
+        filters_snapshot = replace(self.filters)
 
         def _worker() -> None:
             cursor = start_cursor
@@ -1318,14 +1452,18 @@ class LiveMonitor:
         while j >= 0 and self.display_lines[j].item_key == anchor_key:
             offset += 1
             j -= 1
-        return (anchor_key, offset)
+        return (anchor_key, offset + self.scroll_pos - idx)
 
     def _restore_scroll_anchor(self, anchor_key: Any, offset: int) -> None:
         if anchor_key is None:
             return
         for idx, line in enumerate(self.display_lines):
             if line.item_key == anchor_key:
-                self.scroll_pos = min(self._max_scroll(), idx + offset)
+                target = idx
+                while (target < idx + offset and target + 1 < len(self.display_lines)
+                       and self.display_lines[target + 1].item_key == anchor_key):
+                    target += 1
+                self.scroll_pos = max(0, min(self._max_scroll(), target + min(0, offset)))
                 return
 
     def _apply_refresh_result(self, raw: List[Dict[str, Any]], err: str) -> None:
@@ -1335,69 +1473,74 @@ class LiveMonitor:
             return
 
         self.error_msg = ""
-        # 初始化历史游标（基于原始响应，而不是过滤后的列表）
-        if self.filters.before is not None and self.history_cursor is None:
-            self.history_cursor = self.filters.before + 1
-        raw_ctimes = [c for c in (get_ctime(it) for it in raw) if c > 0]
-        if raw_ctimes:
-            oldest_raw = min(raw_ctimes)
-            if self.history_cursor is None or oldest_raw < self.history_cursor:
-                self.history_cursor = oldest_raw
+        if self.history_cursor is None and raw:
+            self.history_cursor = min(map(get_ctime, raw))
 
+        cursor = self._follow_cursor
+        self._follow_cursor = cursor.advance(raw)
         fetched = filter_with_options(raw, self.filters)
-        was_at_top = self.scroll_pos == 0
-        anchor_key, anchor_offset = self._capture_scroll_anchor()
-
-        arrived: List[Dict[str, Any]] = []
-        for it in fetched:
-            key = get_item_key(it)
-            if key not in self.seen_keys:
-                self.seen_keys.add(key)
-                arrived.append(it)
-
+        # 已见电报可能被更正或不再符合筛选。补拉越过边界的老电报不应变成新消息。
+        updated = {get_item_key(it): it for it in fetched}
+        arrived = [
+            it for key, it in updated.items() if key not in self.seen_keys and cursor.is_new(it)
+        ]
+        previous_new = self.new_keys.copy()
+        at_latest = self.scroll_pos == 0 and not self._in_history
         if self.first_load:
             self.first_load = False
-            self.new_keys = set()
         elif arrived:
             arrived_keys = {get_item_key(it) for it in arrived}
-            if was_at_top:
+            if at_latest:
                 self.new_keys = arrived_keys
             else:
                 self.new_keys.update(arrived_keys)
                 self.unread_new_count += len(arrived)
             self._notify_if_needed(arrived)
-        elif was_at_top:
-            # 用户在顶部看过上一批新消息后，下一次无新消息的刷新才清除 NEW 标记
-            self.new_keys = set()
+        elif at_latest:
+            self.new_keys.clear()
 
-        # 合并去重并按发布时间降序保持顺序一致
-        merged: List[Dict[str, Any]] = []
-        merged_keys: Set[Any] = set()
-        for it in fetched + self.all_items:
-            key = get_item_key(it)
-            if key not in merged_keys:
-                merged.append(it)
-                merged_keys.add(key)
+        raw_keys = {get_item_key(it) for it in raw}
+        merged = []
+        for item in self.all_items:
+            key = get_item_key(item)
+            if key not in raw_keys:
+                merged.append(item)
+            elif key in updated:
+                merged.append(updated[key])
+        if not self._in_history:
+            merged.extend(arrived)
         merged.sort(key=get_ctime, reverse=True)
 
-        # 处于顶部时按上限裁剪，防止长期运行内存无限增长
-        if was_at_top and len(merged) > self.max_items:
-            trimmed = merged[: self.max_items]
-            self.all_items = trimmed
-            self.seen_keys = {get_item_key(it) for it in trimmed}
-            if trimmed:
-                self.history_cursor = get_ctime(trimmed[-1])
+        if len(merged) > self.max_items:
+            # 默认保留最新窗口。若会裁掉当前视口，保留连续的历史窗口，gg 可回到最新。
+            visible = self.display_lines[self.scroll_pos:self.scroll_pos + self._body_height()]
+            visible_keys = {line.item_key for line in visible if line.item_key is not None}
+            overflow = merged[self.max_items:]
+            if not at_latest and (self.loading_history or any(
+                get_item_key(it) in visible_keys for it in overflow
+            )):
+                self._in_history = True
+                merged = merged[-self.max_items:]
+            else:
+                merged = merged[:self.max_items]
+                self.history_cursor = get_ctime(merged[-1])
                 self.history_exhausted = False
-        else:
-            self.all_items = merged
 
-        self.rebuild_lines(preserve_search=True)
-
-        if was_at_top:
-            self.scroll_pos = 0
+        self.seen_keys = {get_item_key(it) for it in merged}
+        self.new_keys.intersection_update(self.seen_keys)
+        unchanged = (
+            previous_new == self.new_keys
+            and self._layout_date == date.today()
+            and len(merged) == len(self.all_items)
+            and all(a is b or (get_item_key(a) == get_item_key(b)
+                               and self._render_fields(a) == self._render_fields(b))
+                    for a, b in zip(merged, self.all_items))
+        )
+        self.all_items = merged
+        if not unchanged:
+            self.rebuild_lines(preserve_search=True)
+        if at_latest:
             self.unread_new_count = 0
-        elif arrived:
-            self._restore_scroll_anchor(anchor_key, anchor_offset)
 
     def _apply_history_result(
         self,
@@ -1426,11 +1569,16 @@ class LiveMonitor:
 
         if added:
             self.all_items.sort(key=get_ctime, reverse=True)
+            if len(self.all_items) > self.max_items:
+                self._in_history = True
+                self.all_items = self.all_items[-self.max_items:]
+                self.seen_keys = {get_item_key(it) for it in self.all_items}
+                self.new_keys.intersection_update(self.seen_keys)
             self.rebuild_lines(preserve_search=True)
 
     def _notify_if_needed(self, arrived: Sequence[Dict[str, Any]]) -> None:
-        level_a = [it for it in arrived if str(it.get("level") or "").upper() == "A"]
-        if not level_a:
+        important = [it for it in arrived if str(it.get("level") or "C").upper() in self.notify_levels]
+        if not important:
             return
         if self.bell and curses is not None:
             try:
@@ -1438,12 +1586,12 @@ class LiveMonitor:
             except curses.error:
                 pass
         if self.notify:
-            first = level_a[0]
+            first = important[0]
             headline = sanitize_text(
                 first.get("title") or first.get("content") or "收到新的重要电报",
                 single_line=True,
             )
-            title = f"财联社加红电报 (+{len(level_a)})"
+            title = f"财联社电报 (+{len(important)})"
             send_desktop_notification(title, headline)
 
     def _reset_and_reload(self) -> None:
@@ -1460,6 +1608,10 @@ class LiveMonitor:
         self.first_load = True
         self.history_cursor = None
         self.history_exhausted = False
+        self._last_history_trigger = 0.0
+        self._follow_cursor = FollowCursor()
+        self._in_history = False
+        self._line_cache.clear()
         self.error_msg = ""
         self.search_matches = []
         self.search_match_idx = -1
@@ -1468,8 +1620,15 @@ class LiveMonitor:
 
     # ── 行构建与搜索 ──────────────────────────────────────
 
+    def _render_fields(self, it: Dict[str, Any]) -> Tuple[Any, ...]:
+        return (
+            get_ctime(it), it.get("level"), it.get("title"), it.get("content"),
+            it.get("stock_list") if self.show_stock else None, it.get("subjects"),
+        )
+
     def rebuild_lines(self, preserve_search: bool = True) -> None:
         _, w = self._get_dimensions()
+        anchor = self._capture_scroll_anchor()
         prev_match_key: Any = None
         prev_match_occ = 0
         if (
@@ -1488,22 +1647,31 @@ class LiveMonitor:
                 )
 
         lines: List[RenderLine] = []
-        current_date: Optional[str] = None
-        today_str = datetime.now().strftime("%Y-%m-%d")
+        cache = {}
+        current_date: Optional[date] = None
+        today = date.today()
         first_item = True
 
         for it in self.all_items:
-            ctime = get_ctime(it)
             key = get_item_key(it)
-            dt = datetime.fromtimestamp(ctime)
-            item_date = dt.strftime("%Y-%m-%d")
+            signature = (w, self.content_limit, self.show_stock, self._render_fields(it))
+            cached = self._line_cache.get(key)
+            if cached is None or cached.signature != signature:
+                rendered = render_item_lines(it, w, self.content_limit, self.show_stock)
+                cached = CachedItem(
+                    signature,
+                    date.fromtimestamp(get_ctime(it)),
+                    [RenderLine(tag, text, key) for tag, text in rendered],
+                )
+            cache[key] = cached
+            item_date = cached.day
 
             if item_date != current_date:
                 current_date = item_date
                 # 非首条跨天，或首条本身不是今天时显示日期分隔
-                if not first_item or item_date != today_str:
-                    wd = WEEKDAYS[dt.weekday()]
-                    date_label = f"{dt.month:02d}月{dt.day:02d}日，{wd}"
+                if not first_item or item_date != today:
+                    wd = WEEKDAYS[item_date.weekday()]
+                    date_label = f"{item_date.month:02d}月{item_date.day:02d}日，{wd}"
                     if not first_item:
                         lines.append(RenderLine("sep", "", None))
                     lines.append(RenderLine("date", f" {date_label}", None))
@@ -1515,16 +1683,13 @@ class LiveMonitor:
             if key in self.new_keys:
                 lines.append(RenderLine("new", " ★ NEW ", key))
 
-            for tag, text in render_item_lines(
-                it,
-                w,
-                content_limit=self.content_limit,
-                show_stock=self.show_stock,
-            ):
-                lines.append(RenderLine(tag, text, key))
+            lines.extend(cached.lines)
 
+        self._layout_date = today
+        self._line_cache = cache
         self.display_lines = lines
         self.scroll_pos = min(self.scroll_pos, self._max_scroll())
+        self._restore_scroll_anchor(*anchor)
         if self.search_keyword:
             self.update_search(
                 preserve_key=prev_match_key if preserve_search else None,
@@ -1559,7 +1724,7 @@ class LiveMonitor:
             key = get_item_key(it)
             if key in matched_item_keys:
                 continue
-            if kw in _item_searchable_text(it, show_stock=self.show_stock):
+            if kw in _item_searchable_text(it, self.show_stock, self.content_limit):
                 first_idx = first_line_by_item.get(key)
                 if first_idx is not None:
                     matched_line_indices.add(first_idx)
@@ -1683,9 +1848,9 @@ class LiveMonitor:
         kw = self.search_keyword.lower()
         lower = safe_text.lower()
         hl_attr = (
-            curses.color_pair(9) | curses.A_BOLD
+            self._color_pair(9) | curses.A_BOLD
             if is_current
-            else curses.color_pair(8)
+            else self._color_pair(8)
         )
 
         # 查找本行所有子串命中并分段高亮
@@ -1733,15 +1898,15 @@ class LiveMonitor:
         start_y = max(1, (h - box_h) // 2)
         start_x = max(1, (w - box_w) // 2)
         inner_w = box_w - 2
-        border_attr = curses.color_pair(6) | curses.A_BOLD
-        text_attr = curses.color_pair(7)
+        border_attr = self._color_pair(6) | curses.A_BOLD
+        text_attr = self._color_pair(7)
 
         self._safe_addstr(start_y, start_x, "┌" + "─" * inner_w + "┐", box_w, border_attr)
         for i in range(box_h - 2):
             line_text = HELP_LINES[i] if i < len(HELP_LINES) else ""
             clipped = truncate_display_width(line_text, inner_w, ellipsis="…")
             pad = " " * max(0, inner_w - display_width(clipped))
-            row_attr = curses.color_pair(7) | curses.A_BOLD if i == 0 else text_attr
+            row_attr = self._color_pair(7) | curses.A_BOLD if i == 0 else text_attr
             self._safe_addstr(start_y + 1 + i, start_x, "│", 1, border_attr)
             self._safe_addstr(start_y + 1 + i, start_x + 1, clipped + pad, inner_w, row_attr)
             self._safe_addstr(start_y + 1 + i, start_x + 1 + inner_w, "│", 1, border_attr)
@@ -1770,8 +1935,8 @@ class LiveMonitor:
         filter_desc = self.filters.describe()
         if filter_desc:
             header += f"  | 筛选: {', '.join(filter_desc)}"
-        self._safe_addstr(0, 0, header, max_w, curses.color_pair(7) | curses.A_BOLD)
-        self._safe_addstr(1, 0, "─" * max_w, max_w, curses.color_pair(6))
+        self._safe_addstr(0, 0, header, max_w, self._color_pair(7) | curses.A_BOLD)
+        self._safe_addstr(1, 0, "─" * max_w, max_w, self._color_pair(6))
 
         # 内容区
         status_y = h - 2
@@ -1790,7 +1955,7 @@ class LiveMonitor:
                 if self.refreshing or self.loading_history
                 else " 暂无匹配电报（按 r 刷新，按 ↓ 加载更早历史，按 ? 查看帮助）"
             )
-            self._safe_addstr(body_start, 0, empty_msg, max_w, curses.color_pair(7))
+            self._safe_addstr(body_start, 0, empty_msg, max_w, self._color_pair(7))
         else:
             for i in range(body_h):
                 line_idx = self.scroll_pos + i
@@ -1806,17 +1971,21 @@ class LiveMonitor:
                 )
 
         # 底部分隔线
-        self._safe_addstr(status_y, 0, "─" * max_w, max_w, curses.color_pair(6))
+        self._safe_addstr(status_y, 0, "─" * max_w, max_w, self._color_pair(6))
 
         # 状态栏
         total = len(self.all_items)
         parts = [f" 📡 共 {total} 条"]
+        if self._in_history:
+            parts.append("历史窗口，gg回最新")
         if self.refreshing:
             parts.append("⏳ 刷新中...")
         elif self.loading_history:
             parts.append("⏳ 加载历史...")
         elif self.paused:
             parts.append("⏸ 已暂停")
+        elif self._past_deadline():
+            parts.append("已到截止时间")
         else:
             countdown = max(0, int(self.interval - (_time.time() - self.last_fetch)))
             parts.append(f"{countdown}s 后刷新")
@@ -1835,7 +2004,7 @@ class LiveMonitor:
         parts.append("?帮助 /搜索 q退出")
 
         status = " | ".join(parts)
-        self._safe_addstr(status_y + 1, 0, status, max_w, curses.color_pair(6) | curses.A_BOLD)
+        self._safe_addstr(status_y + 1, 0, status, max_w, self._color_pair(6) | curses.A_BOLD)
 
         if self.show_help:
             self._draw_help_overlay(h, w)
@@ -1965,6 +2134,8 @@ class LiveMonitor:
 
         if key == ord("g"):
             if prev_pending_g > 0 and (now - prev_pending_g) <= GG_TIMEOUT_SECONDS:
+                if self._in_history:
+                    self._reset_and_reload()
                 self.scroll_pos = 0
                 self.unread_new_count = 0
                 self._pending_g_time = 0.0
@@ -2025,6 +2196,10 @@ class LiveMonitor:
 
         return True
 
+    def _past_deadline(self) -> bool:
+        return (self.filters.before is not None and self.filters.before < int(self._poll_started)
+                and not self.first_load and not self.error_msg)
+
     def _main(self, stdscr: Any) -> None:
         self._init_curses(stdscr)
         stdscr.timeout(200)
@@ -2038,6 +2213,7 @@ class LiveMonitor:
             if (
                 not self.paused
                 and not self.refreshing
+                and not self._past_deadline()
                 and self.last_fetch > 0
                 and (now - self.last_fetch) >= self.interval
             ):
@@ -2125,8 +2301,10 @@ def _non_negative_int(value: str) -> int:
 
 def _time_arg_type(value: str) -> int:
     try:
-        return parse_time_arg(value)
-    except ValueError as exc:
+        ts = parse_time_arg(value)
+        datetime.fromtimestamp(ts)
+        return ts
+    except (OverflowError, ValueError, OSError) as exc:
         raise argparse.ArgumentTypeError(str(exc)) from exc
 
 
@@ -2149,7 +2327,7 @@ def build_parser() -> argparse.ArgumentParser:
     fetch_group = parser.add_argument_group("获取控制")
     fetch_group.add_argument(
         "-n", "--count", type=_positive_int, default=20,
-        help="获取条数（默认 20）",
+        help="获取条数（默认 20，实时模式为首次筛选前条数，全屏最多 2000 条）",
     )
     fetch_group.add_argument(
         "--since", type=_time_arg_type, default=None,
@@ -2167,7 +2345,7 @@ def build_parser() -> argparse.ArgumentParser:
     filter_group = parser.add_argument_group("筛选")
     filter_group.add_argument(
         "-l", "--level", type=_level_arg_type, default=None,
-        help="按等级筛选: A(加红)/B(重要)/C(普通)，支持组合如 A,B 或 AB",
+        help="按等级筛选: A/B/C，支持组合如 A,B 或 AB，网站加红分类请用 -c 加红",
     )
     filter_group.add_argument(
         "-k", "--keyword", action="append", default=None,
@@ -2213,11 +2391,15 @@ def build_parser() -> argparse.ArgumentParser:
     )
     follow_group.add_argument(
         "--bell", action="store_true",
-        help="live 模式收到 A 级（加红）新电报时终端响铃提醒",
+        help="全屏模式收到指定等级的新电报时响铃（默认 A）",
     )
     follow_group.add_argument(
         "--notify", action="store_true",
-        help="live 模式收到 A 级（加红）新电报时发送桌面通知（macOS）",
+        help="全屏模式收到指定等级的新电报时发送桌面通知（macOS，默认 A）",
+    )
+    follow_group.add_argument(
+        "--notify-level", type=_level_arg_type, default=("A",), metavar="LEVELS",
+        help="全屏响铃和桌面通知的等级，如 A,B（默认 A，不改变显示筛选）",
     )
 
     return parser
@@ -2261,6 +2443,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                         show_stock=not args.no_stock,
                         bell=args.bell,
                         notify=args.notify,
+                        initial_count=args.count,
+                        notify_levels=args.notify_level,
+                        use_color=should_use_color(args.color),
                     )
                     monitor.run()
                 return 0

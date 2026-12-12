@@ -6,7 +6,7 @@
 
 ```
 cls-telegraph/
-  cls_telegraph.py            # 核心单文件 CLI（CLSClient / FilterOptions / LiveMonitor / CLI）
+  cls_telegraph.py            # 核心单文件 CLI（CLSClient / FilterOptions / FollowCursor / LiveMonitor / CLI）
   pyproject.toml              # 打包配置，注册 console script: cls-telegraph
   setup.py                    # 兼容旧版 pip (< 21.3) / setuptools (< 61) 的可编辑安装垫片
   requirements.txt            # 依赖: requests, wcwidth, windows-curses(win32)
@@ -78,6 +78,12 @@ python3 -m unittest discover -s tests -v
    - CLI：支持相对时间与日期时间解析（`2h`/`09:30`/`2026-04-02`）、多等级（`-l A,B`）、多关键词与 `--exclude`、TTY/`NO_COLOR` 自动色彩控制、`-f --json` NDJSON 流式输出
    - 工程化：新增 `pyproject.toml`、`LICENSE`、`tests/test_cls_telegraph.py` 单元测试套件
 
+### 第九阶段（v0.3.0）：实时补拉与长时间运行
+
+- v1 单页限制为 50 条。全屏与 NDJSON 通过 `fetch_follow` 共享首次分页和后续补拉。以原始数据最新一秒和该秒 ID 集合记录 `FollowCursor`，补拉时重叠一秒，整轮成功才更新进度。
+- 全屏历史窗口和 NDJSON 去重记录分别限制为 2000 条。全屏按电报缓存日期与排版，列表变化时恢复阅读位置。
+- 全屏支持 `-n`、`--color`、`--notify-level`。截止时间已过时停止自动刷新，NDJSON 输出完成后退出。
+
 ## 电报数据字段
 
 每条电报（`roll_data` 数组元素）的关键字段：
@@ -88,7 +94,7 @@ python3 -m unittest discover -s tests -v
 | title | 标题（可能为空） |
 | content | 正文（常以 `【标题】` 开头） |
 | ctime | 发布 Unix 时间戳 |
-| level | 重要等级: A(加红/重大), B(较重要), C(普通) |
+| level | 重要等级 A/B/C，服务端 red 分类也可包含 B 级 |
 | stock_list | 关联股票数组，含 name, StockID, RiseRange |
 | subjects | 所属话题数组，含 subject_id, subject_name |
 | reading_num | 阅读量 |

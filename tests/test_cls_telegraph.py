@@ -82,6 +82,16 @@ class FakeStdscr:
 
 
 class TestTextUtils(unittest.TestCase):
+    def test_narrow_terminal_keeps_each_cjk_character(self) -> None:
+        for width in range(10, 20):
+            lines = cls.render_item_lines(_make_item(title="测试中文"), width)
+            self.assertTrue(all(cls.display_width(t) < width for _, t in lines))
+            self.assertEqual("".join(ch for _, t in lines for ch in t if ch in "测试中文"), "测试中文")
+
+    def test_short_correction_after_common_prefix_remains_visible(self) -> None:
+        prefix = "这是一段有二十个以上汉字的标题和正文重复前缀"
+        self.assertEqual(cls.extract_display_body(prefix + "原稿", prefix + "修订"), prefix + "修订")
+
     def test_sanitize_text(self) -> None:
         self.assertEqual(cls.sanitize_text("a\r\nb\rc\td\x00e"), "a\nb\nc    de")
         self.assertEqual(cls.sanitize_text("a\nb", single_line=True), "a b")
@@ -211,6 +221,32 @@ class TestTimeAndFilter(unittest.TestCase):
 
 
 class TestCLSClient(unittest.TestCase):
+    def test_both_endpoints_reject_malformed_pages(self) -> None:
+        with cls.CLSClient(retries=0) as client:
+            for rows in ("wrong", {}, [None], [{"ctime": 10**12}], [{"ctime": 1, "id": []}],
+                         [{"ctime": 1, "stock_list": 1}], [{"ctime": 1, "title": []}]):
+                response = {"errno": 0, "error": 0, "data": {"roll_data": rows}}
+                with self.subTest(rows=rows), mock.patch.object(client, "_get_json", return_value=response):
+                    with self.assertRaises(cls.CLSError):
+                        client.fetch_v1()
+                    with self.assertRaises(cls.CLSError):
+                        client.fetch_nodeapi()
+
+    def test_requests_are_capped_and_batch_uses_two_pages_for_100(self) -> None:
+        with cls.CLSClient(retries=0) as client:
+            def response(url, params):
+                self.assertEqual(int(params["rn"]), 50)
+                end = int(params.get("last_time", 101))
+                rows = [_make_item(i, i) for i in range(end - 1, end - 51, -1)]
+                return {"errno": 0, "error": 0, "data": {"roll_data": rows}}
+
+            with mock.patch.object(client, "_get_json", side_effect=response) as get:
+                rows = client.fetch_batch(100, cls.FilterOptions(before=100))
+                self.assertEqual([r["id"] for r in rows], list(range(100, 0, -1)))
+                self.assertEqual(get.call_count, 2)
+                client.fetch_v1(count=100)
+                client.fetch_nodeapi(count=51)
+
     def test_make_sign_includes_empty_params(self) -> None:
         p1 = {"app": "CailianpressWeb", "category": "", "os": "web"}
         p2 = {"app": "CailianpressWeb", "os": "web"}
@@ -296,7 +332,109 @@ class TestCLSClient(unittest.TestCase):
             client.close()
 
 
+class TestFollow(unittest.TestCase):
+    def setUp(self) -> None:
+        self.client = mock.Mock(spec=cls.CLSClient)
+        self.head = 100
+        self.client.fetch_latest.side_effect = self.latest
+        self.client.fetch_v1.side_effect = self.page
+
+    def latest(self, count, category):
+        return self.page(self.head + 1, count, category)
+
+    def page(self, last_time, count, category):
+        self.assertLessEqual(count, 50)
+        return [_make_item(i, i, "A" if i % 5 == 0 else "C")
+                for i in range(last_time - 1, max(0, last_time - count - 1), -1)]
+
+    def stream(self, filters, count, polls=1):
+        out = io.StringIO()
+        with mock.patch.object(cls._time, "sleep"), redirect_stdout(out):
+            cls.stream_ndjson(self.client, filters, initial_count=count, max_polls=polls)
+        return [json.loads(line)["id"] for line in out.getvalue().splitlines()]
+
+    def test_large_startup_before_stops_at_deadline(self) -> None:
+        ids = self.stream(cls.FilterOptions(before=170, category="red"), 100, polls=2)
+        self.assertEqual(ids, list(range(71, 171)))
+        self.client.fetch_latest.assert_not_called()
+        calls = self.client.fetch_v1.call_args_list
+        self.assertEqual(calls[0].kwargs["last_time"], 171)
+        self.assertTrue(all(c.kwargs["category"] == "red" for c in calls))
+        self.assertEqual(sum(c.kwargs["last_time"] == 171 for c in calls), 1)
+
+    def test_gap_after_filtered_first_page_and_failed_backfill(self) -> None:
+        # 首轮无匹配。第二轮补拉失败，第三轮须从第一次的原始 ID 102 继续。
+        self.client.fetch_latest.side_effect = [
+            self.page(103, 2, ""), self.page(213, 2, ""), self.page(216, 2, "")
+        ]
+        failures = [True]
+
+        def backfill(**kw):
+            if failures:
+                failures.pop()
+                raise cls.CLSError("连接中断")
+            return self.page(**kw)
+
+        self.client.fetch_v1.side_effect = backfill
+        errors = io.StringIO()
+        with redirect_stderr(errors):
+            ids = self.stream(cls.FilterOptions(levels=("A",)), 2, polls=3)
+        self.assertEqual(ids, list(range(105, 216, 5)))
+        self.assertIn("连接中断", errors.getvalue())
+
+    def test_same_second_split_across_pages_and_polls(self) -> None:
+        self.client.fetch_latest.side_effect = [
+            [_make_item(1, 100)], [_make_item(4, 101)], [_make_item(5, 101)]
+        ]
+        self.client.fetch_v1.side_effect = [
+            [_make_item(4, 101), _make_item(3, 101), _make_item(2, 100), _make_item(1, 100)],
+            [_make_item(5, 101), _make_item(4, 101), _make_item(3, 101), _make_item(2, 100)],
+        ]
+        ids = self.stream(cls.FilterOptions(), 1, polls=3)
+        self.assertEqual(ids[:2], [1, 2])
+        self.assertEqual(sorted(ids), [1, 2, 3, 4, 5])
+        self.assertEqual(self.client.fetch_v1.call_args_list[0].kwargs["last_time"], 102)
+
+    def test_stalled_backfill_is_reported(self) -> None:
+        self.client.fetch_v1.side_effect = None
+        self.client.fetch_v1.return_value = self.latest(2, "")
+        with self.assertRaisesRegex(cls.CLSError, "未前进"):
+            cls.fetch_follow(self.client, cls.FilterOptions(), 2, cls.FollowCursor(1, frozenset({1})))
+        self.assertEqual(self.client.fetch_v1.call_count, 1)
+
+    def test_stream_does_not_replay_after_id_eviction(self) -> None:
+        self.client.fetch_latest.side_effect = [self.page(11, 10, ""), self.page(12, 10, "")]
+        with mock.patch.object(cls, "MAX_LIVE_ITEMS", 3):
+            self.assertEqual(self.stream(cls.FilterOptions(), 10, 2), list(range(1, 12)))
+
+    def test_tui_uses_same_pagination_and_resets_on_category_change(self) -> None:
+        mon = cls.LiveMonitor(self.client, cls.FilterOptions(), initial_count=3)
+        # 用同步 worker 验证真实的请求/事件/状态合并路径。
+        with mock.patch.object(cls.threading, "Thread", side_effect=lambda target, daemon: mock.Mock(start=target)):
+            mon.trigger_refresh()
+            mon._drain_results()
+            self.assertEqual(len(mon.all_items), 3)
+            self.head += 72
+            mon.trigger_refresh()
+            mon._drain_results()
+            self.assertEqual([it["id"] for it in mon.all_items], list(range(172, 97, -1)))
+            self.assertEqual(mon.history_cursor, 98)
+            mon.handle_key(ord("2"))
+            mon._drain_results()
+            self.assertEqual(len(mon.all_items), 3)
+            self.client.fetch_latest.assert_called_with(count=3, category="red")
+
+
 class TestFormattersAndStreaming(unittest.TestCase):
+    def test_plain_output_removes_raw_controls_in_all_fields(self) -> None:
+        item = _make_item(title="标题\x07", content="正文\x00",
+                          stocks=[{"name": "股票\r", "StockID": "ID\x07"}],
+                          subjects=[{"subject_name": "话题\x1b"}])
+        out = io.StringIO()
+        with redirect_stdout(out):
+            cls.format_terminal([item], use_color=False)
+        self.assertNotRegex(out.getvalue(), r"[\x00\x07\r\x1b]")
+
     def test_should_use_color_respects_no_color_and_tty(self) -> None:
         fake_tty = mock.Mock()
         fake_tty.isatty.return_value = True
@@ -367,6 +505,85 @@ class TestLiveMonitor(unittest.TestCase):
         mon._stdscr = FakeStdscr(h=16, w=60)
         mon._tag_attr = {k: 0 for k in ("normal", "level_a", "level_b", "content", "stock", "subject", "date", "sep", "new")}
         return mon
+
+    def test_cache_skips_unchanged_and_restores_anchor_after_edit(self) -> None:
+        mon = self._make_monitor()
+        rows = [_make_item(i, 2000 + i) for i in range(20, 0, -1)]
+        mon._apply_refresh_result(rows, "")
+        mon.scroll_pos = next(i for i, line in enumerate(mon.display_lines) if line.item_key == 16)
+        lines = mon.display_lines
+        with mock.patch.object(cls, "render_item_lines", wraps=cls.render_item_lines) as render:
+            mon._apply_refresh_result([dict(rows[0], reading_num=2)], "")
+            self.assertIs(mon.display_lines, lines)
+            render.assert_not_called()
+            mon._apply_refresh_result([dict(rows[0], content="更正正文" * 80)], "")
+            self.assertEqual(render.call_count, 1)
+            self.assertEqual(mon.display_lines[mon.scroll_pos].item_key, 16)
+            mon._stdscr.w = 40
+            mon.rebuild_lines()
+            self.assertEqual(render.call_count, 21)
+            self.assertEqual(mon.display_lines[mon.scroll_pos].item_key, 16)
+
+    def test_unmatched_correction_and_truncated_search(self) -> None:
+        mon = self._make_monitor(cls.FilterOptions(levels=("A",)))
+        mon.content_limit = 4
+        item = _make_item(1, 100, "A", "标题", "【标题】这是正文隐藏词")
+        mon._apply_refresh_result([item], "")
+        mon.search_keyword = "隐藏词"
+        mon.update_search()
+        self.assertEqual(mon.search_matches, [])
+        mon._apply_refresh_result([dict(item, level="C")], "")
+        self.assertEqual(mon.all_items, [])
+        self.assertFalse(mon._line_cache)
+        self.assertFalse(mon.seen_keys)
+
+    def test_bounded_history_retains_view_and_gg_loads_latest(self) -> None:
+        mon = self._make_monitor()
+        mon.max_items = 20
+        mon._apply_refresh_result([_make_item(i, i) for i in range(40, 20, -1)], "")
+        mon.scroll_pos = mon._max_scroll()
+        anchor = mon._capture_scroll_anchor()
+        mon._apply_refresh_result([_make_item(i, i) for i in range(45, 40, -1)], "")
+        self.assertEqual(mon._capture_scroll_anchor(), anchor)
+        self.assertTrue(mon._in_history)
+        self.assertEqual(mon.unread_new_count, 5)
+        mon._apply_history_result([_make_item(i, i) for i in range(20, 15, -1)], 16, False, "")
+        self.assertEqual(mon._capture_scroll_anchor(), anchor)
+        self.assertEqual(mon.history_cursor, 16)
+        mon._apply_refresh_result([_make_item(45, 45), _make_item(46, 46)], "")
+        self.assertEqual(mon.unread_new_count, 6)
+        self.assertEqual([it["id"] for it in mon.all_items], list(range(35, 15, -1)))
+        self.assertEqual(set(mon._line_cache), mon.seen_keys)
+        self.assertEqual(len(mon.seen_keys), mon.max_items)
+        self.assertTrue(mon.new_keys <= mon.seen_keys)
+        with mock.patch.object(mon, "trigger_refresh") as refresh:
+            mon.handle_key(ord("g"))
+            mon.handle_key(ord("g"))
+            refresh.assert_called_once()
+            self.assertFalse(mon._in_history)
+            self.assertFalse(mon._line_cache)
+
+    def test_b_level_notification_is_opt_in(self) -> None:
+        mon = self._make_monitor()
+        mon.notify = True
+        mon._apply_refresh_result([_make_item(1, 100)], "")
+        with mock.patch.object(cls, "send_desktop_notification") as notify:
+            mon._apply_refresh_result([_make_item(2, 101, "B")], "")
+            notify.assert_not_called()
+            mon.notify_levels = ("A", "B")
+            mon._apply_refresh_result([_make_item(3, 102, "B", "提醒内容")], "")
+            notify.assert_called_once_with("财联社电报 (+1)", "提醒内容")
+
+    @unittest.skipIf(cls.curses is None, "缺少 curses")
+    def test_monochrome_draw_never_uses_color_pairs(self) -> None:
+        mon = self._make_monitor()
+        mon.use_color = False
+        mon._apply_refresh_result([_make_item()], "")
+        mon.search_keyword = "标题"
+        mon.update_search()
+        mon.show_help = True
+        with mock.patch.object(cls.curses, "color_pair", side_effect=AssertionError):
+            mon.draw()
 
     def test_category_passed_on_refresh_and_header(self) -> None:
         mon = self._make_monitor(cls.FilterOptions(category="red"))
@@ -608,6 +825,30 @@ class TestLiveMonitor(unittest.TestCase):
 
 
 class TestCLI(unittest.TestCase):
+    def test_follow_cli_options(self) -> None:
+        with mock.patch.object(cls, "LiveMonitor") as monitor:
+            self.assertEqual(cls.main(["-f", "-n", "3", "--color", "never",
+                                       "--notify", "--notify-level", "B,A"]), 0)
+            options = monitor.call_args.kwargs
+            self.assertEqual(options["initial_count"], 3)
+            self.assertFalse(options["use_color"])
+            self.assertEqual(options["notify_levels"], ("A", "B"))
+            self.assertIsNone(options["filters"].levels)
+
+    @unittest.skipIf(cls.curses is None, "缺少 curses")
+    def test_non_interactive_tui_reports_jsonl_alternative(self) -> None:
+        err = io.StringIO()
+        with mock.patch.object(cls.sys.stdin, "isatty", return_value=False), redirect_stderr(err):
+            self.assertEqual(cls.main(["-f"]), 1)
+        self.assertIn("-f --jsonl", err.getvalue())
+
+    def test_invalid_time_and_notification_arguments(self) -> None:
+        for args in (["--before", "1700000000000"], ["--since", "9999999999d"],
+                     ["--notify-level", "D"]):
+            with self.subTest(args=args), redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as err:
+                cls.main(args)
+            self.assertEqual(err.exception.code, 2)
+
     def test_validation_errors(self) -> None:
         buf = io.StringIO()
         with redirect_stderr(buf):

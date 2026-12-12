@@ -13,7 +13,7 @@ if _MAJOR >= 61:
 else:
     setuptools.setup(
         name="cls-telegraph",
-        version="0.2.2",
+        version="0.3.0",
         description="财联社电报 CLI - 在终端获取、筛选和实时监控财联社电报快讯",
         python_requires=">=3.8",
         py_modules=["cls_telegraph"],
